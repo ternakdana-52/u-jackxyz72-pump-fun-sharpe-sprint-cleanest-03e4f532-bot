@@ -7,14 +7,16 @@
 // - One fixed stake per position (0.15 SOL), bought in a single order, never pyramided.
 //   A runner gets no extra size, so no coin can dominate the PnL the way a momentum
 //   pyramid lets it: the top-3-coin share of PnL stays low by construction.
-// - Entries only on a *steady* climb, not a vertical one: the entry window is split into
-//   thirds and each third must show non-negative net inflow with the newest third the
-//   strongest, spread over several distinct buyers, with no single trade accounting for
-//   most of the rise. A one-trade spike that dumps straight after is exactly the trade
-//   that wrecks an hourly Sharpe.
-// - Every exit is tight and early: a 6% stop loss, a 12% take-profit that banks the win
-//   instead of riding it into a round trip, a 10% trailing stop armed at +6%, a fade
-//   exit when flow turns, and a short maximum hold (~4 minutes). Positions rarely live
+// - Entries buy a DIP, not a rise: the dev window showed chasing a rising tape loses
+//   (win rate ~15% — a fresh curve's micro-rise mostly reverts the moment you buy it).
+//   Instead the bot buys a curve that ran up, fell 25-40% off its recent high, and is
+//   being bought again: the last few trades must show buyers stepping back in, with the
+//   most recent trade a buy, and the last tick must not be a new low — the dip has
+//   stopped falling before we buy it. A dip that is still being sold is skipped; only
+//   a dip that buyers are already catching gets money.
+// - Every exit is tight and early: a 7% stop loss, a 10% take-profit, a "recover half
+//   the dip" exit once the price has bounced part of the way back to its high, a fade
+//   exit when flow turns, and a short maximum hold (~2 minutes). Positions rarely live
 //   across an hour boundary, so the hourly marks stay close to cash.
 // - The guardrail probes are a safety net only: the main strategy is expected to clear
 //   the 20-coin bar on its own, and probes fire only when fills or coins lag the pace
@@ -30,27 +32,17 @@
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
 export interface Params {
-  /** Entry window in slots. */
-  window: number;
-  /** Net buy SOL (buys minus sells) over the window. */
-  minNetSol: number;
-  /** Buy trades in the window. */
-  minBuys: number;
-  /** Distinct buying wallets in the window. */
-  minBuyers: number;
-  /** Price now over price at the window start, minus 1. */
-  minPriceUp: number;
-  /** Upper bound on that rise: skip curves that already ran too far inside one window. */
-  maxPriceUp: number;
-  /** Price now at least this share of the window's high. */
-  nearHigh: number;
-  /** Largest single wallet's share of the window's buy SOL. */
-  maxBuyerShare: number;
-  /** Largest single trade's share of the window's price rise; above this the move is a spike. */
-  maxSpikeShare: number;
+  /** Lookback (slots) for the recent high the dip is measured from. */
+  highWindow: number;
+  /** Enter when price is at least this far below the recent high (fraction)... */
+  ddMin: number;
+  /** ...and not further than this (a collapse, not a dip). */
+  ddMax: number;
   /** Curve real SOL bounds at entry. */
   minRqSol: number;
   maxRqSol: number;
+  /** The recent high must have come with at least this much real SOL. */
+  minHighRqSol: number;
   /** Slots since the CreateEvent before an entry is allowed. */
   minAge: number;
   /** SOL in one position (single buy, no pyramid). */
@@ -59,12 +51,22 @@ export interface Params {
   minBuySol: number;
   /** Slippage on buys (bps); sells always go out at 10000. */
   buySlipBps: number;
+  /** Of the last `flowTrades` trades at least `minBuys` must be buys... */
+  flowTrades: number;
+  minBuys: number;
+  /** ...and the most recent trade must be a buy (the dip is being bought). */
+  lastMustBeBuy: boolean;
+  /** Net SOL bought over the last `flowTrades` trades must be at least this. */
+  minNetFlow: number;
+  /** The last trade must not make a new low versus the previous `settleTrades`
+      trades: the dip has stopped falling before we buy it. */
+  settleTrades: number;
   /** Exits. */
   stopLoss: number;
   takeProfit: number;
-  trail: number;
-  /** The trailing stop arms once value reached cost * (1 + trailArm). */
-  trailArm: number;
+  /** Sell when the price has recovered this share of the dip gap and gain > minRecoverGain. */
+  recoverShare: number;
+  minRecoverGain: number;
   fadeWindow: number;
   /** Exit when net SOL over the fade window falls below -fadeNetSol. */
   fadeNetSol: number;
@@ -92,29 +94,29 @@ export interface Params {
 }
 
 export const DEFAULT_PARAMS: Params = {
-  window: 40,
-  minNetSol: 0.5,
-  minBuys: 4,
-  minBuyers: 4,
-  minPriceUp: 0.02,
-  maxPriceUp: 0.2,
-  nearHigh: 0.93,
-  maxBuyerShare: 0.6,
-  maxSpikeShare: 0.5,
-  minRqSol: 1,
-  maxRqSol: 40,
+  highWindow: 1500,
+  ddMin: 0.25,
+  ddMax: 0.4,
+  minRqSol: 3,
+  maxRqSol: 60,
+  minHighRqSol: 3,
   minAge: 1500,
   stakeSol: 0.15,
   minBuySol: 0.01,
   buySlipBps: 1500,
-  stopLoss: 0.06,
-  takeProfit: 0.12,
-  trail: 0.1,
-  trailArm: 0.06,
+  flowTrades: 6,
+  minBuys: 3,
+  lastMustBeBuy: true,
+  minNetFlow: 0,
+  settleTrades: 4,
+  stopLoss: 0.07,
+  takeProfit: 0.1,
+  recoverShare: 0.5,
+  minRecoverGain: 0.03,
   fadeWindow: 20,
   fadeNetSol: 0.5,
   bigSellSol: 5,
-  maxHold: 1200,
+  maxHold: 600,
   cooldown: 300,
   maxEntries: 2,
   maxMain: 5,
@@ -138,6 +140,7 @@ interface TapeTrade {
   sol: number;
   user: string;
   price: number;
+  realSol: number;
 }
 
 interface CurveTape {
@@ -149,8 +152,11 @@ interface CurveTape {
 
 interface OpenPosition {
   openedSlot: number;
-  bestValueSol: number;
   investedSol: number;
+  /** Price when the position was opened. */
+  entryPrice: number;
+  /** Recent high the dip was measured from at entry. */
+  entryHigh: number;
   lastValueSol: number;
   exitArmed: boolean;
   sawFill: boolean;
@@ -169,7 +175,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       portfolio value when that hour started. */
   let hourBucket = -1;
   let hourStartValueSol = 0;
-  const keepSlots = Math.max(p.window, p.fadeWindow) + 5;
+  const keepSlots = Math.max(p.highWindow, p.fadeWindow) + 5;
 
   const tapeFor = (mint: Pubkey): CurveTape => {
     let t = tapes.get(mint);
@@ -192,68 +198,54 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
   };
 
   /**
-   * Is this curve a buy right now? The window is cut into thirds; the climb must be
-   * steady (every third non-negative net flow, newest third strongest), spread over
-   * several buyers, and free of any single trade that made most of the rise.
+   * Is this curve a dip buy right now? Returns the recent high when it is, else 0.
+   * The price must sit 25-40% below its high over the lookback, the high itself must
+   * have come with real liquidity, and the last few trades must show buyers stepping
+   * back in with the most recent trade a buy.
    */
-  const entryOk = (t: CurveTape, now: number, realSol: number): boolean => {
-    if (realSol < p.minRqSol || realSol > p.maxRqSol) return false;
-    if (t.created === null || now - t.created < p.minAge) return false;
-    const from = now - p.window;
-    const third = p.window / 3;
-    const flowThirds = [0, 0, 0];
-    let buySol = 0;
-    let sellSol = 0;
-    let buys = 0;
-    let startPrice = -1;
+  const dipSignal = (t: CurveTape, now: number, realSol: number): number => {
+    if (realSol < p.minRqSol || realSol > p.maxRqSol) return 0;
+    if (t.created === null || now - t.created < p.minAge) return 0;
+    if (t.trades.length < p.flowTrades) return 0;
     let high = 0;
-    let lastPrice = 0;
-    let biggestJump = 0;
-    let prevPrice = -1;
-    const byUser = new Map<string, number>();
-    for (const tr of t.trades) {
-      if (tr.slot <= from) {
-        startPrice = tr.price;
-        prevPrice = tr.price;
-        continue;
+    let highRealSol = 0;
+    for (let i = t.trades.length - 1; i >= 0; i--) {
+      const tr = t.trades[i]!;
+      if (now - tr.slot > p.highWindow) break;
+      if (tr.price > high) {
+        high = tr.price;
+        highRealSol = tr.realSol;
       }
-      if (startPrice < 0) {
-        startPrice = tr.price;
-        prevPrice = tr.price;
-      }
-      const signed = tr.buy ? tr.sol : -tr.sol;
-      const idx = tr.slot <= from + third ? 0 : tr.slot <= from + 2 * third ? 1 : 2;
-      flowThirds[idx] = (flowThirds[idx] ?? 0) + signed;
-      if (tr.buy) {
-        buySol += tr.sol;
-        buys++;
-        byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
-      } else {
-        sellSol += tr.sol;
-      }
-      if (prevPrice > 0 && tr.price > prevPrice) {
-        const jump = tr.price / prevPrice - 1;
-        if (jump > biggestJump) biggestJump = jump;
-      }
-      prevPrice = tr.price;
-      if (tr.price > high) high = tr.price;
-      lastPrice = tr.price;
     }
-    if (buys < p.minBuys || byUser.size < p.minBuyers) return false;
-    if (buySol - sellSol < p.minNetSol) return false;
-    // Steady climb: no third may be net selling, and the newest third must carry the most.
-    if (flowThirds[0]! < 0 || flowThirds[1]! < 0 || flowThirds[2]! < 0) return false;
-    if (flowThirds[2]! < flowThirds[1]! || flowThirds[1]! < flowThirds[0]!) return false;
-    if (startPrice <= 0) return false;
-    const rise = lastPrice / startPrice - 1;
-    if (rise < p.minPriceUp || rise > p.maxPriceUp) return false;
-    if (lastPrice < high * p.nearHigh) return false;
-    // No single trade may have made most of the rise: that is a spike, not a climb.
-    if (biggestJump > p.maxSpikeShare * rise) return false;
-    let topBuyer = 0;
-    for (const v of byUser.values()) if (v > topBuyer) topBuyer = v;
-    if (topBuyer > p.maxBuyerShare * buySol) return false;
-    return true;
+    if (high <= 0 || highRealSol < p.minHighRqSol) return 0;
+    const last = t.trades[t.trades.length - 1]!;
+    const dd = 1 - last.price / high;
+    if (dd < p.ddMin || dd > p.ddMax) return 0;
+    // The dip must have stopped falling: the last tick may not be a new low
+    // versus the previous settleTrades ticks.
+    if (p.settleTrades > 1 && t.trades.length > p.settleTrades) {
+      let low = Infinity;
+      for (let i = t.trades.length - p.settleTrades; i < t.trades.length - 1; i++) {
+        const pr = t.trades[i]!.price;
+        if (pr < low) low = pr;
+      }
+      if (last.price < low) return 0;
+    }
+    let buys = 0;
+    let net = 0;
+    const n = Math.min(p.flowTrades, t.trades.length);
+    for (let i = t.trades.length - n; i < t.trades.length; i++) {
+      const tr = t.trades[i]!;
+      if (tr.buy) {
+        buys++;
+        net += tr.sol;
+      } else {
+        net -= tr.sol;
+      }
+    }
+    if (buys < p.minBuys || net < p.minNetFlow) return 0;
+    if (p.lastMustBeBuy && !last.buy) return 0;
+    return high;
   };
 
   /** What a position would bring back if sold now (curve + tx fees deducted), in SOL. */
@@ -305,6 +297,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             sol,
             user: e.user,
             price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves),
+            realSol: Number(e.real_quote_reserves) / LAMPORTS,
           });
           touched.add(e.mint);
           if (!e.is_buy && sol >= p.bigSellSol) bigSell.add(e.mint);
@@ -362,13 +355,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const tokens = Number(holding.token_amount);
         const value = closeValueSol(tokens, vq, vt, txSol);
         const cost = Number(holding.cost_lamports) / LAMPORTS;
-        if (value > pos.bestValueSol) pos.bestValueSol = value;
+        const gain = cost > 0 ? value / cost - 1 : 0;
         pos.lastValueSol = value;
+        const price = vq / vt;
+        // Bank the win at take-profit, or once the price has recovered half the dip
+        // gap and the trade is already green.
+        const recovered = pos.entryPrice + p.recoverShare * (pos.entryHigh - pos.entryPrice);
         let exit = pos.exitArmed;
-        // Bank the win: a capped upside is steadier than riding a runner into a round trip.
-        if (!exit && value >= cost * (1 + p.takeProfit)) exit = true;
-        if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && pos.bestValueSol >= cost * (1 + p.trailArm) && value < pos.bestValueSol * (1 - p.trail)) exit = true;
+        if (!exit && gain >= p.takeProfit) exit = true;
+        if (!exit && price >= recovered && gain >= p.minRecoverGain) exit = true;
+        if (!exit && gain <= -p.stopLoss) exit = true;
         if (!exit && recentFlow(tapeFor(mint), now, p.fadeWindow) < -p.fadeNetSol) exit = true;
         if (!exit && bigSell.has(mint)) exit = true;
         if (!exit && now - pos.openedSlot > p.maxHold) exit = true;
@@ -419,7 +415,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         const t = tapes.get(mint)!;
         if (t.entries >= p.maxEntries || now - t.lastExitSlot < p.cooldown) continue;
         const realSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        if (!entryOk(t, now, realSol)) continue;
+        const high = dipSignal(t, now, realSol);
+        if (high === 0) continue;
+        const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
         let amount = Math.min(capSol, p.stakeSol, p.maxExposureSol - exposureSol);
         if (amount > freeSol - txSol) amount = freeSol - txSol;
@@ -430,8 +428,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         exposureSol += amount;
         open.set(mint, {
           openedSlot: now,
-          bestValueSol: 0,
           investedSol: amount,
+          entryPrice: price,
+          entryHigh: high,
           lastValueSol: 0,
           exitArmed: false,
           sawFill: false,
