@@ -9,15 +9,19 @@
 //   pyramid lets it: the top-3-coin share of PnL stays low by construction.
 // - Entries buy a DIP, not a rise: the dev window showed chasing a rising tape loses
 //   (win rate ~15% — a fresh curve's micro-rise mostly reverts the moment you buy it).
-//   Instead the bot buys a curve that ran up, fell 25-40% off its recent high, and is
+//   Instead the bot buys a curve that ran up, fell 32-50% off its recent high, and is
 //   being bought again: the last few trades must show buyers stepping back in, with the
 //   most recent trade a buy, and the last tick must not be a new low — the dip has
 //   stopped falling before we buy it. A dip that is still being sold is skipped; only
-//   a dip that buyers are already catching gets money.
-// - Every exit is tight and early: a 7% stop loss, a 10% take-profit, a "recover half
-//   the dip" exit once the price has bounced part of the way back to its high, a fade
-//   exit when flow turns, and a short maximum hold (~2 minutes). Positions rarely live
-//   across an hour boundary, so the hourly marks stay close to cash.
+//   a dip that buyers are already catching gets money. Only curves holding at least
+//   15 SOL of real liquidity qualify: smaller curves are mostly dying.
+// - Every exit is tight and early, except the stop, which is deliberately wide: a 3%
+//   take-profit banks the win the moment it exists (sweeps showed waiting for +10-30%
+//   loses more trades than it gains — the bounce usually gives back a few percent and
+//   then fades), an 18% stop loss that lets noise pass instead of shaking the trade
+//   out, a "recover half the dip" exit as a backup, a single huge sell, and a short
+//   maximum hold (~2 minutes). Positions rarely live across an hour boundary, so the
+//   hourly marks stay close to cash.
 // - The guardrail probes are a safety net only: the main strategy is expected to clear
 //   the 20-coin bar on its own, and probes fire only when fills or coins lag the pace
 //   the elapsed block time implies.
@@ -68,7 +72,8 @@ export interface Params {
   recoverShare: number;
   minRecoverGain: number;
   fadeWindow: number;
-  /** Exit when net SOL over the fade window falls below -fadeNetSol. */
+  /** Exit when net SOL over the fade window falls below -fadeNetSol. Set far above
+      any real flow to switch the exit off: sweeps showed it cuts winners early. */
   fadeNetSol: number;
   /** Exit on any single recorded sell of at least this many SOL. */
   bigSellSol: number;
@@ -95,30 +100,30 @@ export interface Params {
 
 export const DEFAULT_PARAMS: Params = {
   highWindow: 1500,
-  ddMin: 0.25,
-  ddMax: 0.4,
-  minRqSol: 3,
+  ddMin: 0.32,
+  ddMax: 0.5,
+  minRqSol: 15,
   maxRqSol: 60,
   minHighRqSol: 3,
-  minAge: 1500,
-  stakeSol: 0.15,
+  minAge: 1000,
+  stakeSol: 0.35,
   minBuySol: 0.01,
   buySlipBps: 1500,
   flowTrades: 6,
-  minBuys: 3,
+  minBuys: 4,
   lastMustBeBuy: true,
   minNetFlow: 0,
   settleTrades: 4,
-  stopLoss: 0.07,
-  takeProfit: 0.1,
+  stopLoss: 0.18,
+  takeProfit: 0.03,
   recoverShare: 0.5,
   minRecoverGain: 0.03,
   fadeWindow: 20,
-  fadeNetSol: 0.5,
+  fadeNetSol: 1000,
   bigSellSol: 5,
   maxHold: 600,
-  cooldown: 300,
-  maxEntries: 2,
+  cooldown: 150,
+  maxEntries: 3,
   maxMain: 5,
   maxExposureSol: 0.75,
   targetCoins: 30,
